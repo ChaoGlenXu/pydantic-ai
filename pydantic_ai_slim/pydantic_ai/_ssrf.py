@@ -552,18 +552,13 @@ async def safe_download(
             if max_bytes is not None and not any(k.lower() == 'accept-encoding' for k in request_headers):
                 request_headers['Accept-Encoding'] = _BOUNDED_ACCEPT_ENCODING
 
-            # Make request with Host header set to original hostname. Keep the existing
-            # buffered path for callers without a body limit.
-            if max_bytes is None:
-                response = await client.get(
-                    request_url,
-                    headers=request_headers,
-                    extensions=extensions,
-                    follow_redirects=False,
-                )
-            else:
-                request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
-                response = await client.send(request, follow_redirects=False, stream=True)
+            # Make request with Host header set to original hostname. The response is
+            # streamed on every path so gzip bodies can be decoded here rather than by
+            # httpx's `GZipDecoder`, which stops after the first member of a concatenated
+            # (multi-member) stream and accepts streams cut off before the trailer
+            # (https://github.com/pydantic/pydantic-ai/issues/7159).
+            request = client.build_request('GET', request_url, headers=request_headers, extensions=extensions)
+            response = await client.send(request, follow_redirects=False, stream=True)
 
             # Check if we need to follow a redirect
             if response.is_redirect:
@@ -592,55 +587,43 @@ async def safe_download(
             # Not a redirect, we're done
             try:
                 response.raise_for_status()
-                if max_bytes is not None:
-                    content = await _read_capped_body(response, max_bytes)
-                    # Body is already decoded, so the reconstructed response must not carry
-                    # the content coding, or `httpx.Response` would run it through the decoder
-                    # again. `content-length` described the encoded body and no longer applies;
-                    # httpx recomputes it from `content`.
-                    decoded_headers = [
-                        (key, value)
-                        for key, value in response.headers.multi_items()
-                        if key.lower() not in ('content-encoding', 'content-length')
-                    ]
-                    return httpx.Response(
-                        response.status_code,
-                        headers=decoded_headers,
-                        content=content,
-                        request=response.request,
-                        history=response.history,
-                        extensions=response.extensions,
-                    )
+                return await _read_response(response, max_bytes)
             finally:
-                if max_bytes is not None:
-                    await response.aclose()
-            return response
+                await response.aclose()
 
 
 def _download_exceeds(max_bytes: int) -> ValueError:
     return ValueError(_DOWNLOAD_EXCEEDS_TEMPLATE.format(max_bytes=max_bytes))
 
 
-async def _read_capped_body(response: httpx.Response, max_bytes: int) -> bytes:
-    """Read a streamed response body without buffering more than `max_bytes` of decoded data.
+async def _read_response(response: httpx.Response, max_bytes: int | None) -> httpx.Response:
+    """Read a streamed response body, decoding gzip here and enforcing `max_bytes` when set.
 
     Streams the *encoded* body via `aiter_raw` so oversized wire traffic is rejected as it
-    arrives, and applies gzip with zlib's output `max_length` so a highly compressible payload
-    cannot expand past `max_bytes` mid-decode.
+    arrives, and drives the gzip decoder directly: concatenated (multi-member) streams are
+    followed in full and streams cut off before the trailer raise, neither of which httpx's
+    `GZipDecoder` does (https://github.com/pydantic/pydantic-ai/issues/7159). When the body
+    was decoded here, the returned response carries the decoded bytes without the
+    `content-encoding`/`content-length` headers, so `httpx.Response` does not run the decoder
+    again and `content-length` (which described the encoded body) is recomputed.
 
-    Only `identity` and `gzip`/`x-gzip` are supported on this path. Codings that cannot be
-    size-limited while streaming are rejected; callers with `max_bytes` also send
-    `Accept-Encoding: identity, gzip` so servers are not invited to use them.
+    With `max_bytes` set, only `identity` and `gzip`/`x-gzip` are supported. Codings that
+    cannot be size-limited while streaming are rejected; callers with `max_bytes` also send
+    `Accept-Encoding: identity, gzip` so servers are not invited to use them. Without
+    `max_bytes`, other codings are decoded by httpx as before.
 
     Some transports (e.g. httpx mock responses built from an in-memory `content=` bytes object)
     preload the body and mark the stream consumed; in that case the decoded body is already in
     `response.content` and we only enforce the size cap on it.
     """
     if response.is_stream_consumed:
-        data = response.content
-        if len(data) > max_bytes:
+        if max_bytes is not None and len(response.content) > max_bytes:
             raise _download_exceeds(max_bytes)
-        return data
+        if 'content-encoding' not in response.headers:
+            return response
+        # `response.content` is the decoded body, so the coding must be stripped below
+        # or the reconstructed response would run it through the decoder again.
+        return _rebuild_decoded(response, response.content)
 
     encodings: list[str] = []
     for value in response.headers.get_list('content-encoding'):
@@ -649,42 +632,92 @@ async def _read_capped_body(response: httpx.Response, max_bytes: int) -> bytes:
             if coding and coding != 'identity':
                 encodings.append(coding)
 
-    if not encodings:
-        return await _read_capped_identity(response, max_bytes)
     if encodings in (['gzip'], ['x-gzip']):
-        return await _read_capped_gzip(response, max_bytes)
-    raise ValueError(
-        f'Unsupported content-encoding for bounded download: {encodings}. '
-        f'Only identity and gzip can be size-limited while streaming.'
+        content = await _read_gzip(response, max_bytes)
+    elif not encodings:
+        content = await _read_identity(response, max_bytes)
+    elif max_bytes is None:
+        # Let httpx decode codings we don't handle ourselves (e.g. brotli, zstd).
+        await response.aread()
+        return response
+    else:
+        raise ValueError(
+            f'Unsupported content-encoding for bounded download: {encodings}. '
+            f'Only identity and gzip can be size-limited while streaming.'
+        )
+
+    return _rebuild_decoded(response, content)
+
+
+def _rebuild_decoded(response: httpx.Response, content: bytes) -> httpx.Response:
+    """Rebuild a response around an already-decoded body.
+
+    The body no longer carries its content coding, so `content-encoding` must be dropped or
+    `httpx.Response` would run it through the decoder again; `content-length` described the
+    encoded body and no longer applies, so it is dropped and httpx recomputes it from `content`.
+    """
+    decoded_headers = [
+        (key, value)
+        for key, value in response.headers.multi_items()
+        if key.lower() not in ('content-encoding', 'content-length')
+    ]
+    return httpx.Response(
+        response.status_code,
+        headers=decoded_headers,
+        content=content,
+        request=response.request,
+        history=response.history,
+        extensions=response.extensions,
     )
 
 
-async def _read_capped_identity(response: httpx.Response, max_bytes: int) -> bytes:
+async def _read_identity(response: httpx.Response, max_bytes: int | None) -> bytes:
     content = bytearray()
     async for raw in response.aiter_raw():
-        if len(content) + len(raw) > max_bytes:
+        if max_bytes is not None and len(content) + len(raw) > max_bytes:
             raise _download_exceeds(max_bytes)
         content.extend(raw)
     return bytes(content)
 
 
-async def _read_capped_gzip(response: httpx.Response, max_bytes: int) -> bytes:
+async def _read_gzip(response: httpx.Response, max_bytes: int | None) -> bytes:
+    """Decode a gzip response body, following concatenated members and rejecting truncation.
+
+    RFC 1952 section 2.2 defines a gzip file as a series of members; all of them are decoded
+    rather than only the first. A stream that ends before a member's trailer raises instead of
+    being returned as a silently partial document; a fully empty body is still allowed, as some
+    servers send `content-encoding: gzip` with no body at all.
+    """
     content = bytearray()
     encoded_total = 0
+    empty = True
     decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
     async for raw in response.aiter_raw():
         encoded_total += len(raw)
-        if encoded_total > max_bytes:
+        if max_bytes is not None and encoded_total > max_bytes:
             raise _download_exceeds(max_bytes)
         while raw:
-            # Decompressing one byte past the cap distinguishes an oversized body from one that
-            # exactly fills it, so a gzip CRC/ISIZE trailer arriving in a later chunk is still
-            # consumed (it produces no output) instead of being rejected.
-            content.extend(decompressor.decompress(raw, max_length=max_bytes + 1 - len(content)))
-            if len(content) > max_bytes:
-                raise _download_exceeds(max_bytes)
+            empty = False
+            if max_bytes is None:
+                content.extend(decompressor.decompress(raw))
+            else:
+                # Decompressing one byte past the cap distinguishes an oversized body from one
+                # that exactly fills it, so a gzip CRC/ISIZE trailer arriving in a later chunk
+                # is still consumed (it produces no output) instead of being rejected.
+                content.extend(decompressor.decompress(raw, max_length=max_bytes + 1 - len(content)))
+                if len(content) > max_bytes:
+                    raise _download_exceeds(max_bytes)
             raw = decompressor.unconsumed_tail
+            if decompressor.eof:
+                # A member ended; any remaining bytes start the next member of a
+                # concatenated stream, so continue with a fresh decompressor.
+                raw = decompressor.unused_data
+                if not raw:
+                    break
+                decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
     content.extend(decompressor.flush())
-    if len(content) > max_bytes:
+    if max_bytes is not None and len(content) > max_bytes:
         raise _download_exceeds(max_bytes)
+    if not decompressor.eof and not empty:
+        raise ValueError('Truncated gzip response body: the stream ended before the gzip trailer.')
     return bytes(content)

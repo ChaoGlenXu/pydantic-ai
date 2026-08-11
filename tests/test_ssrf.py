@@ -624,15 +624,16 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         response = await safe_download('https://example.com/file.txt')
         assert response.content == b'test content'
 
-        mock_client.get.assert_called_once()
-        call_args = mock_client.get.call_args
-        assert '93.184.215.14' in call_args[0][0]
+        mock_client.send.assert_called_once()
+        call_args = mock_client.build_request.call_args
+        assert '93.184.215.14' in call_args[0][1]
         assert call_args[1]['headers']['Host'] == 'example.com'
         assert call_args[1]['extensions'] == {'sni_hostname': 'example.com'}
 
@@ -764,6 +765,79 @@ class TestSafeDownload:
         with pytest.raises(ValueError, match='maximum size of 16 bytes'):
             await safe_download('https://example.com/file.txt', max_bytes=16)
 
+    @pytest.mark.parametrize('max_bytes', [None, 1_000_000])
+    async def test_gzip_multi_member_decoded_fully(
+        self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
+    ) -> None:
+        """A concatenated (multi-member) gzip body is decoded in full, not cut at the first member.
+
+        RFC 1952 section 2.2 allows a gzip stream to contain multiple members; httpx's
+        `GZipDecoder` silently returns only the first (#7159).
+        """
+        body = gzip.compress(b'first-member\n') + gzip.compress(b'second-member\n')
+        serve_requests(stream_response(body, content_encoding='gzip'))
+
+        response = await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+
+        assert response.content == b'first-member\nsecond-member\n'
+        assert 'content-encoding' not in response.headers
+
+    @pytest.mark.parametrize('max_bytes', [None, 1_000_000])
+    async def test_gzip_multi_member_split_across_chunks(
+        self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
+    ) -> None:
+        """Multi-member decoding works when the member boundary falls on or inside a chunk."""
+        first, second = gzip.compress(b'first-member\n'), gzip.compress(b'second-member\n')
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            async def stream() -> AsyncIterator[bytes]:
+                # First chunk ends exactly at the member boundary plus a few bytes of the next
+                # member; the rest arrives later.
+                yield first + second[:5]
+                yield second[5:]
+
+            return httpx.Response(200, content=stream(), headers={'content-encoding': 'gzip'}, request=request)
+
+        serve_requests(handle_request)
+
+        response = await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+        assert response.content == b'first-member\nsecond-member\n'
+
+    @pytest.mark.parametrize('max_bytes', [None, 1_000_000])
+    async def test_gzip_truncated_stream_raises(
+        self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
+    ) -> None:
+        """A gzip stream cut off before its trailer raises instead of returning partial data.
+
+        `zlib.decompressobj.flush()` only flushes pending output and does not verify that the
+        end-of-stream marker arrived, so a connection dropped mid-body would otherwise yield a
+        silently partial document (#7159).
+        """
+        body = gzip.compress(b'x' * 200 + b'END-OF-DOCUMENT\n')
+        serve_requests(stream_response(body[:-12], content_encoding='gzip'))
+
+        with pytest.raises(ValueError, match='Truncated gzip response body'):
+            await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+
+    @pytest.mark.parametrize('max_bytes', [None, 1_000_000])
+    async def test_gzip_empty_body_allowed(
+        self, serve_requests: Callable[[RequestHandler], None], max_bytes: int | None
+    ) -> None:
+        """A completely empty gzip body is tolerated: some servers send the header with no body."""
+        serve_requests(stream_response(b'', content_encoding='gzip'))
+
+        response = await safe_download('https://example.com/file.txt', max_bytes=max_bytes)
+        assert response.content == b''
+
+    async def test_gzip_decoded_on_default_path(self, serve_requests: Callable[[RequestHandler], None]) -> None:
+        """Without `max_bytes`, gzip is still decoded by `safe_download` itself, exactly once."""
+        serve_requests(stream_response(gzip.compress(b'streamed content'), content_encoding='gzip'))
+
+        response = await safe_download('https://example.com/file.txt')
+
+        assert response.content == b'streamed content'
+        assert 'content-encoding' not in response.headers
+
     async def test_max_bytes_x_gzip_alias(self, serve_requests: Callable[[RequestHandler], None]) -> None:
         payload = b'x-gzip body'
         serve_requests(stream_response(gzip.compress(payload), content_encoding='x-gzip'))
@@ -860,6 +934,9 @@ class TestSafeDownload:
         """Streamed gzip rejects when the final flush would push the decoded body past the cap."""
 
         class _Flushy:
+            eof = False
+            unused_data = b''
+
             def decompress(self, data: bytes, max_length: int = 0) -> bytes:
                 return b'abcd'
 
@@ -895,12 +972,13 @@ class TestSafeDownload:
         ]
 
         mock_client = AsyncMock()
-        mock_client.get.side_effect = [redirect_response, final_response]
+        mock_client.build_request = MagicMock()
+        mock_client.send.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
         response = await safe_download('https://example.com/file.txt')
         assert response.content == b'final content'
-        assert mock_client.get.call_count == 2
+        assert mock_client.send.call_count == 2
 
     async def test_redirect_to_private_ip_blocked(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
         redirect_response = AsyncMock()
@@ -913,7 +991,8 @@ class TestSafeDownload:
         ]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -927,7 +1006,8 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match=f'Too many redirects \\({_MAX_REDIRECTS + 1}\\)'):
@@ -946,14 +1026,15 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.side_effect = [redirect_response, final_response]
+        mock_client.build_request = MagicMock()
+        mock_client.send.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
         response = await safe_download('https://example.com/old-path/file.txt')
         assert response.content == b'final content'
 
-        second_call = mock_client.get.call_args_list[1]
-        assert '/new-path/file.txt' in second_call[0][0]
+        second_call = mock_client.build_request.call_args_list[1]
+        assert '/new-path/file.txt' in second_call[0][1]
 
     async def test_missing_location_header(self, mock_dns: AsyncMock, mock_ssrf_client: MagicMock) -> None:
         redirect_response = AsyncMock()
@@ -963,7 +1044,8 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match='Redirect response missing Location header'):
@@ -985,14 +1067,15 @@ class TestSafeDownload:
         ]
 
         mock_client = AsyncMock()
-        mock_client.get.side_effect = [redirect_response, final_response]
+        mock_client.build_request = MagicMock()
+        mock_client.send.side_effect = [redirect_response, final_response]
         mock_ssrf_client.return_value = mock_client
 
         response = await safe_download('https://example.com/file.txt')
         assert response.content == b'final content'
-        assert mock_client.get.call_count == 2
+        assert mock_client.send.call_count == 2
 
-        second_call = mock_client.get.call_args_list[1]
+        second_call = mock_client.build_request.call_args_list[1]
         assert second_call[1]['headers']['Host'] == 'cdn.example.com'
 
     async def test_protocol_relative_redirect_to_private_blocked(
@@ -1008,7 +1091,8 @@ class TestSafeDownload:
         ]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match='Access to private/internal IP address'):
@@ -1022,12 +1106,13 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download('http://example.com/file.txt')
 
-        call_args = mock_client.get.call_args
+        call_args = mock_client.build_request.call_args
         assert call_args[1]['extensions'] == {}
 
     async def test_protocol_validation(self) -> None:
@@ -1045,7 +1130,8 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download('https://example.com/file.txt', timeout=60)
@@ -1060,7 +1146,8 @@ class TestSafeDownload:
         mock_dns.return_value = [(2, 1, 6, '', ('93.184.215.14', 0))]
 
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download('https://example.com/file.txt')
@@ -1089,7 +1176,7 @@ class TestSafeDownload:
 
         def tracking_create(**kwargs: Any) -> httpx.AsyncClient:
             client = httpx.AsyncClient()
-            client.get = AsyncMock(return_value=mock_response)
+            client.send = AsyncMock(return_value=mock_response)
             created_clients.append(client)
             return client
 
@@ -1107,7 +1194,8 @@ class TestSafeDownload:
         mock_response.is_redirect = False
         mock_response.raise_for_status = lambda: None
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download('https://example.com/page', allowed_domains=['example.com'])
@@ -1130,7 +1218,8 @@ class TestSafeDownload:
         mock_response.is_redirect = False
         mock_response.raise_for_status = lambda: None
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download(url, allowed_domains=['example.com'])
@@ -1155,7 +1244,8 @@ class TestSafeDownload:
         mock_response.is_redirect = False
         mock_response.raise_for_status = lambda: None
         mock_client = AsyncMock()
-        mock_client.get.return_value = mock_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = mock_response
         mock_ssrf_client.return_value = mock_client
 
         await safe_download('https://example.com/page', blocked_domains=['evil.com'])
@@ -1170,7 +1260,8 @@ class TestSafeDownload:
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://evil.com/payload'}
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match='is blocked'):
@@ -1188,7 +1279,8 @@ class TestSafeDownload:
         redirect_response.is_redirect = True
         redirect_response.headers = {'location': 'https://other.com/page'}
         mock_client = AsyncMock()
-        mock_client.get.return_value = redirect_response
+        mock_client.build_request = MagicMock()
+        mock_client.send.return_value = redirect_response
         mock_ssrf_client.return_value = mock_client
 
         with pytest.raises(ValueError, match='not in the allowed domains'):
@@ -1231,7 +1323,7 @@ class TestSensitiveHeaderStrippingOnRedirects:
 
     @staticmethod
     def _client(*responses: AsyncMock) -> tuple[AsyncMock, list[dict[str, str]]]:
-        """A mock client whose `get` snapshots the sent headers at call time.
+        """A mock client whose `build_request` snapshots the sent headers at call time.
 
         `call_args_list` records the headers dict by reference, so a strip that
         happened after the request went out would be invisible to it.
@@ -1240,14 +1332,18 @@ class TestSensitiveHeaderStrippingOnRedirects:
         sent_headers: list[dict[str, str]] = []
         responses_iter = iter(responses)
 
-        async def get(url: str, **kwargs: Any) -> AsyncMock:
+        def build_request(method: str, url: str, **kwargs: Any) -> tuple[str, str]:
+            sent_headers.append(dict(kwargs['headers']))
+            return method, url
+
+        async def send(request: Any, **kwargs: Any) -> AsyncMock:
             # `follow_redirects=False` is load-bearing: `safe_download` must follow
             # redirects itself so that every hop is re-validated.
             assert kwargs['follow_redirects'] is False
-            sent_headers.append(dict(kwargs['headers']))
             return next(responses_iter)
 
-        client.get = get
+        client.build_request = build_request
+        client.send = send
         return client, sent_headers
 
     @staticmethod
